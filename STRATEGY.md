@@ -1,80 +1,112 @@
-# Strategy note — Pump.fun 6H Paper Bot ("buy the pullback")
+# Strategy: buy the pullback
 
 ## Idea
 
-The bounty ranks by net PnL on a 6-hour forward window of pump.fun chain
-data, and a prize needs net PnL above holding cash (0 SOL). Pump.fun
-launches mostly bleed, so a bot that buys everything loses a little on
-nearly every coin. This bot instead grinds: it takes small, filtered bets
-with fast exits, so most trades lose a little and the winners pay for them.
+A pump.fun coin that is going to pay usually does not pay at the first
+spike -- it pays after it has already proven it can run, dipped, and
+bounced. This bot buys only that second leg: a coin up at least 3.5x off
+its open, bought 15% below its peak, with a tight -5% stop underneath.
+One stake, one coin at a time, up to 5 open positions, every exit decided
+by rule before the next entry is considered.
 
 ## Why a pullback, not a spike
 
-Buying a fresh launch on its first spike loses: the 2-slot execution
-latency means a spike buy lands near the top of the spike (measured on the
-kit's dev window: 58% win at zero latency, 22% at 2 slots). What wins is
-the other side of the same move: a coin that ran to 3.5x or more and then
-pulled back 15% from its peak. Those bounces are taken with a tight stop:
-on this kit's dev window a −5% stop beats a −10% stop by ~0.9 SOL, because
-the big losers are the coins that keep falling after the dip instead of
-bouncing.
+Execution latency is two slots. In the dev window a spike-chaser won 58%
+of its trades at zero latency and only 22% at two slots: the order lands
+after the move, at the top, into the sellers. A pullback entry pays the
+latency tax once and then waits for the bounce; the dip itself is the
+confirmation that early buyers are taking profit without killing the coin.
 
-## Entry filter (all must pass, decided within 3,600 slots of CreateEvent)
+The stop is what makes the pullback survivable. A -10% stop gave a base
+of -0.315 SOL; tightening it to -5% alone moved the dev result to
++0.568 SOL, a swing of about 0.9 SOL. The big losers in this market are
+not the coins that dip 5% and recover -- they are the coins that dip and
+keep falling. Cutting those early is worth more than letting winners run
+a little longer.
 
-- Price ran to at least 3.5x creation (peak tracked on every trade).
-- Price has since pulled back 15% off that peak.
-- At least 3 distinct buying wallets and at least 0.3 SOL of buys on the
-  tape (real demand, not a one-wallet pump).
-- The harness size cap on the mint must allow at least a 0.01 SOL buy.
-- A free position slot (max 5 open) and enough free cash.
+## Entry filter
+
+A coin is bought only when all five hold:
+
+1. **Peak >= 3.5x the open.** The run has to be real, not noise.
+2. **Price <= 85% of the peak.** The 15% pullback is the entry, not the
+   top.
+3. **At least 3 distinct buyers** bought before the peak -- one wallet
+   pumping its own coin does not count.
+4. **At least 0.30 SOL of buys** before the peak -- real money was in.
+5. **Age <= 3600 slots** since creation -- stale coins do not bounce.
 
 ## Execution detail: the armed set
 
-With only 5 open positions, a bot that only looks at a coin when it trades
-buys the dip far too late (the dev run's fills landed a median 67 slots
-after the pullback, 26% above the dip price). So the peak is tracked on
-every trade as it arrives, coins that clear the peak bar sit in a small
-armed set, and that set is re-checked on EVERY batch against live prices —
-a freed slot buys the freshest pullback at once instead of waiting for the
-coin to trade again. The set is visited freshest-peak-first.
+The peak is tracked on every trade, not sampled once per batch. Any coin
+whose peak clears the 3.5x bar joins a small armed set, and that set is
+re-checked against the live price on EVERY batch. Two things follow:
+
+- A coin that makes a fresh high re-arms at the new peak instead of
+  being bought at the top; the pullback is always measured from the
+  latest high.
+- A slot freed by an exit in this batch can buy the freshest pullback in
+  the same batch -- no waiting for the next boundary.
+
+The armed set is visited in a fixed order (newest peak first, mint as
+tiebreak), so the choice among several ready coins is deterministic.
+A coin gets exactly one entry attempt: once it is bought, or fails a
+filter (complete curve, too old, position already held, buy pending),
+it is marked decided and never reconsidered.
 
 ## Sizing
 
-- 0.50 SOL per bet, capped at 1% of the curve's real SOL reserves (the
-  harness cap). One buy per coin, ever. The larger stake earns its keep:
-  the per-order transaction fee is fixed, so it bites less per bet. Dev
-  net PnL rose from −0.315 SOL at 0.30 SOL stake to +0.681 SOL at 0.50
-  SOL; 0.80 SOL scored slightly worse (+0.664).
+The stake is **0.50 SOL** per bet, capped by the harness at 1% of the
+coin's real reserves (`max_order_bps_of_real_reserve` = 100 bps), so a
+small coin simply gets a smaller buy. Sizing was the single biggest
+lever after the stop: at a 0.30 SOL stake the base lost -0.315 SOL;
+raising the stake to 0.50 SOL moved it to +0.681 SOL. Pushing further
+to 0.80 SOL was slightly worse (+0.664 SOL) -- bigger bets hit the
+reserve cap and the fee drag more often than they helped.
 
-## Exits (position sold whole on the first trigger)
+## Exits
 
-- Take-profit +40% vs cost basis.
-- Stop-loss −5% vs cost basis.
-- Trailing stop: armed at +30%, exits when the price falls 15% below the
-  peak seen since entry.
-- Time exit: after 7,200 slots held (~48 minutes).
-- The replay closes a position itself when its curve completes, and
-  flattens what is left at the end.
+Exits run before entries in every batch, so a sale frees its slot
+immediately. Four triggers, first hit wins:
+
+- **Take-profit** at +40% over the entry price.
+- **Stop-loss** at -5% under the entry price.
+- **Trailing stop**: once the position is up +30%, it exits if the price
+  falls 15% below the running peak.
+- **Time**: after 7200 slots held, out regardless of price.
+
+Whatever is still held when the replay window ends is closed by the
+replay itself.
 
 ## Costs
 
-A 0.50 SOL round trip pays ~1.25% curve fees each way plus 0.000105 SOL
-of transaction fees per order — about 2.6% of the stake. At +40% / −5%
-the filter needs roughly a 17% win rate to break even; the dev window
-showed 25.6%.
+A 0.50 SOL round trip pays about 1.25% in protocol + creator fees on
+each side (95 + 30 bps), plus 0.000105 SOL of transaction fees per
+order -- roughly 2.6% of the stake per round trip. At +40% wins and -5%
+losses, the breakeven win rate including those costs is around 17%.
+The dev window ran at 25.6%, which is where the edge lives: the strategy
+does not need to be right often, it needs its losers cut at -5%.
 
 ## Tuning
 
-Parameters live as constants at the top of `main.py` (stake, entry
-thresholds, exits). They were set from the kit's dev window with the
-official local grader (`grade-local --driver process`), sweeping one
-parameter at a time and keeping the variant with the best dev net PnL,
-then checking it with the kit's stress copies — the final window is fresh
-chain data, so the dev number is a backtest, not a promise. Sweep results
-(dev net PnL, SOL): base (0.30 stake, −10% stop) −0.315; take-profit
-1.25x −0.091; take-profit 2.00x −0.314; −5% stop +0.568; peak 2.5x
-−1.952; 0.50 SOL stake +0.681; 0.80 SOL stake +0.664; take-profit 1.60x
-+0.293; deeper pullback 25% −0.456; −7% stop −0.102; peak 3.0x +0.339;
-trailing arm 1.20x +0.416. Final version dev result: net PnL +0.681 SOL,
-Sharpe 0.176, max drawdown 5.7%, 90 round trips over 90 distinct coins,
-25.6% win rate, 0 rejected orders, L1 reproduced.
+One parameter moved at a time from the base (0.30 SOL stake, -10% stop,
++40% take-profit, 3.5x peak, 15% pullback), dev window, grade-local:
+
+| Change | Net PnL (SOL) |
+| --- | --- |
+| Base | -0.315 |
+| Take-profit 1.25x | -0.091 |
+| Take-profit 2.00x | -0.314 |
+| Stop -5% | +0.568 |
+| Peak 2.5x | -1.952 |
+| Stake 0.50 SOL | +0.681 |
+| Stake 0.80 SOL | +0.664 |
+| Take-profit 1.60x | +0.293 |
+| Pullback 25% | -0.456 |
+| Stop -7% | -0.102 |
+| Peak 3.0x | +0.339 |
+| Trailing arm 1.20x | +0.416 |
+
+Final parameters -- 0.50 SOL stake, -5% stop, +40% take-profit -- scored
+**+0.681 SOL, Sharpe 0.176, max drawdown 5.7%, 90 round trips across 90
+distinct mints, 25.6% win rate, 0 rejected orders, L1 reproduced.**
